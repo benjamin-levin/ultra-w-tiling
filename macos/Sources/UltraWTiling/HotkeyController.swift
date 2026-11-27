@@ -27,7 +27,7 @@ final class HotkeyController {
         nextID += 1
         handlers[id] = handler
 
-        var hotkeyID = EventHotKeyID(signature: Self.signature, id: id)
+        let hotkeyID = EventHotKeyID(signature: Self.signature, id: id)
         var hotkeyRef: EventHotKeyRef?
         let modifiers = UInt32(cmdKey | optionKey)
         let result = RegisterEventHotKey(
