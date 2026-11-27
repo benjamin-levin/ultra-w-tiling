@@ -175,7 +175,18 @@ EOF
   esac
 }
 
+missing_packages() {
+  local package
+  for package in "${packages[@]}"; do
+    dpkg-query -W -f='${Status}\n' "$package" 2>/dev/null | grep -q '^install ok installed$' || echo "$package"
+  done
+}
+
 install_dependencies() {
+  if [[ -z "$(missing_packages)" ]]; then
+    say "Build dependencies are already installed"
+    return
+  fi
   say "Validating sudo"
   sudo -v
 
@@ -252,7 +263,7 @@ configure_build() {
 
 build_kwin() {
   say "Building patched KWin"
-  cmake --build "$BUILD" --parallel "$(nproc)" 2>&1 | tee "$BUILD_LOG"
+  cmake --build "$BUILD" --parallel "${JOBS:-$(nproc)}" 2>&1 | tee "$BUILD_LOG"
 }
 
 stage_install() {
@@ -580,14 +591,37 @@ reconfigure_kwin() {
 
 main() {
   local user_only=0
+  local build_only=0
   for arg in "$@"; do
     case "$arg" in
       --user-only) user_only=1 ;;
+      --build-only) build_only=1 ;;
       --restart-kwin) RESTART_KWIN=1 ;;
       --restart-only) restart_kwin; return ;;
-      *) die "Unknown option: $arg (use --user-only, --restart-kwin or --restart-only)" ;;
+      *) die "Unknown option: $arg (use --build-only, --user-only, --restart-kwin or --restart-only)" ;;
     esac
   done
+
+  # --build-only builds the patched KWin into a staging tree and stops: nothing
+  # under /usr or your home directory changes (sudo only for missing apt packages).
+  if [[ "$build_only" == "1" ]]; then
+    install_dependencies
+    prepare_source
+    align_dependency_versions
+    verify_patched_source
+    configure_build
+    build_kwin
+    stage_install
+    cat <<EOF
+
+Built patched KWin $KWIN_VERSION, staged in $STAGE/usr (nothing installed).
+Install it with ./scripts/install.sh (run with the same WORKDIR, it reuses this build).
+
+Configure log: $CONFIG_LOG
+Build log:     $BUILD_LOG
+EOF
+    return
+  fi
 
   # --user-only refreshes the KWin script, D-Bus service and shortcuts in your
   # home directory without sudo or rebuilding KWin.

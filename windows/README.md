@@ -14,13 +14,15 @@ Settings live in `HKCU\Software\UltraWTiling\Displays` (one `columns,rows` value
 
 ## Build
 
+On Windows, double-click `build.cmd` in the repository root, or run it in a terminal (it calls `windows\build.ps1`). It uses the first compiler it finds: `zig`, `clang++` or MinGW-w64 `g++` on `PATH`. With none, it downloads Zig 0.13 (about 80 MB, no installer, no admin rights) into `windows\.tools`, after checking it against the SHA-256 that ziglang.org publishes. `-NoDownload` turns the download off. The first Zig build takes about 1.5 minutes, because Zig compiles its C++ runtime (warnings from files under `zig\lib` are expected). Later builds take a few seconds.
+
 From Linux or macOS with [Zig](https://ziglang.org/download/) 0.13:
 
 ```bash
 windows/build.sh
 ```
 
-This writes `windows/dist/UltraWTiling.exe` (about 350 KB, no runtime to install) and the test helpers `uwz-testwin.exe` and `uwz-display.exe`.
+Both write `windows/dist/UltraWTiling.exe` (about 350 KB, no runtime to install) and the test helpers `uwz-testwin.exe` and `uwz-display.exe`.
 
 ## Displays and scaling
 

@@ -8,6 +8,18 @@ Ultra-W Tiling is an ultrawide window tiling project for 32:9 displays. It provi
 
 The Linux implementation is a Plasma/KWin 6.6.6 customization. The macOS implementation is a native Swift/AppKit menu-bar app. The Windows implementation is a native Win32 tray app in `windows/` (see `windows/README.md`).
 
+## Build from source
+
+Download or clone the repository, then run the build for the system you are on:
+
+| System | Run | Result | Needs |
+|---|---|---|---|
+| Linux (Plasma 6, KWin 6.6.6, apt) | `./build.sh` | Patched KWin, built and staged without installing anything. Install with `./scripts/install.sh`. | Build packages, installed with apt (asks for sudo only if some are missing) |
+| macOS 13 or later | `./build.sh` | `macos/dist/Ultra-W Tiling.app` | Xcode command line tools (`xcode-select --install`) |
+| Windows 10 or 11 (x64) | Double-click `build.cmd`, or run it in a terminal | `windows\dist\UltraWTiling.exe` | Nothing: it uses Zig, clang++ or MinGW g++ if installed, otherwise it downloads Zig (about 80 MB, checksum-verified) into `windows\.tools` |
+
+`./build.sh windows` cross-builds the Windows app from Linux or macOS with [Zig](https://ziglang.org/download/) 0.13.
+
 ## Linux/KWin
 
 The current behavior is:
@@ -42,12 +54,13 @@ After the installer finishes, log out of Plasma Wayland and log back in. To skip
 
 Around the restart, `scripts/kwin-session.sh` saves every window (desktop, position, size, maximized/minimized/fullscreen, stacking order and focus), relaunches the apps that closed (through their desktop file where one exists) and puts every window back as it reappears. What is inside a window is up to the app: browsers and Electron apps reload their own tabs and documents, but unsaved work and anything running in a closed terminal are lost (run tmux inside the terminal to keep sessions). `scripts/kwin-session.sh save` and `scripts/kwin-session.sh restore` also work on their own.
 
-To update only the KWin script, D-Bus service and shortcuts (no sudo, no KWin rebuild, no logout), run `./scripts/install.sh --user-only`.
+To update only the KWin script, D-Bus service and shortcuts (no sudo, no KWin rebuild, no logout), run `./scripts/install.sh --user-only`. To build without installing, run `./build.sh` (the same as `./scripts/install.sh --build-only`). It stages the patched KWin under `$WORKDIR/stage` and changes nothing under `/usr` or your home directory.
 
 Useful environment variables:
 
 - `NOCONFIRM=1` skips the interactive prompt.
 - `WORKDIR=/path` changes the build workspace.
+- `JOBS=8` limits parallel compile jobs (default: all cores).
 - `SRC=/path/to/kwin-v6.6.6` uses an existing KWin source tree.
 - `ALLOW_VERSION_MISMATCH=1` bypasses the installed KWin version guard.
 
@@ -78,7 +91,7 @@ The macOS implementation lives in `macos/`. It uses public macOS APIs rather tha
 - A listen-only Core Graphics event tap watches Option-drag gestures.
 - A transparent AppKit overlay draws the zone preview.
 
-Build it on macOS:
+Build it on macOS (`./build.sh` from the repository root runs the same script):
 
 ```bash
 cd macos
