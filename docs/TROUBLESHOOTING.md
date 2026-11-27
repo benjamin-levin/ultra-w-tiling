@@ -49,6 +49,8 @@ Confirm you logged out and back in after installation. If a distro package upgra
 
 Make sure both Alt and Shift are held during the drag. If Alt-drag moves the window without any outline, check that the KDE window-action modifier (System Settings > Window Management > Window Behavior > Window Actions) is not intercepting it in a way that bypasses interactive move.
 
+Alt must still be held when you release the mouse button for the window to snap. Columns (C/X while Alt is held) are saved as `mode_<output>` and rows (A/Z while Alt is held) are saved as `rows_<output>` in the `[UltrawideZones]` group of `~/.config/kwinrc`; delete that key to reset an output to one row.
+
 The old external input watcher should be disabled:
 
 ```bash
@@ -74,3 +76,7 @@ Useful logs:
 journalctl --user -b
 journalctl -b
 ```
+
+## Columns are uneven
+
+The KWin script checks every display and virtual desktop every 3 seconds and evens out uneven columns, logging `Ultrawide Zones: evened N uneven columns on <output>` to the user journal (`journalctl --user | grep evened`). If that line keeps appearing, something keeps resizing tiles: usually a patched KWin that is older than the repository (Alt+C/X rebuild columns inside KWin), or KWin's own tile editor. `scripts/install.sh --user-only` warns when the running KWin is older than the one built or installed; run `scripts/install.sh --restart-kwin` to install and load it.

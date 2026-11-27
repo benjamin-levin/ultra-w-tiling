@@ -1,0 +1,18 @@
+{
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Powerhouse"
+            }
+        ],
+        "Category": "Windows and Tasks",
+        "Description": "Shows and sets the Ultrawide Zones columns and rows of the active display",
+        "Icon": "view-split-left-right",
+        "Id": "org.powerhouse.ultrawidezones",
+        "License": "GPL-2.0-or-later",
+        "Name": "Ultrawide Zones",
+        "Version": "1.0"
+    },
+    "KPackageStructure": "Plasma/Applet",
+    "X-Plasma-API-Minimum-Version": "6.0"
+}

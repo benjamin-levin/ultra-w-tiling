@@ -27,8 +27,47 @@ INTROSPECTION_XML = f"""
       <arg name="count" type="i" direction="in"/>
       <arg name="ok" type="b" direction="out"/>
     </method>
+    <method name="SetOutputMode">
+      <arg name="output" type="s" direction="in"/>
+      <arg name="count" type="i" direction="in"/>
+      <arg name="ok" type="b" direction="out"/>
+    </method>
+    <method name="GetOutputModes">
+      <arg name="modes" type="s" direction="out"/>
+    </method>
     <method name="GetMode">
       <arg name="count" type="i" direction="out"/>
+    </method>
+    <method name="SetActiveOutput">
+      <arg name="output" type="s" direction="in"/>
+      <arg name="ok" type="b" direction="out"/>
+    </method>
+    <method name="SetOutputs">
+      <arg name="outputs" type="s" direction="in"/>
+      <arg name="ok" type="b" direction="out"/>
+    </method>
+    <method name="GetLayouts">
+      <arg name="layouts" type="s" direction="out"/>
+    </method>
+    <method name="SetOutputColumns">
+      <arg name="output" type="s" direction="in"/>
+      <arg name="columns" type="i" direction="in"/>
+      <arg name="ok" type="b" direction="out"/>
+    </method>
+    <method name="SetOutputRows">
+      <arg name="output" type="s" direction="in"/>
+      <arg name="rows" type="i" direction="in"/>
+      <arg name="ok" type="b" direction="out"/>
+    </method>
+    <method name="NotifyLayout">
+      <arg name="output" type="s" direction="in"/>
+      <arg name="columns" type="i" direction="in"/>
+      <arg name="rows" type="i" direction="in"/>
+      <arg name="ok" type="b" direction="out"/>
+    </method>
+    <method name="SaveWindowSnapshot">
+      <arg name="snapshot" type="s" direction="in"/>
+      <arg name="ok" type="b" direction="out"/>
     </method>
     <method name="Ping">
       <arg name="ok" type="b" direction="out"/>
@@ -40,10 +79,33 @@ INTROSPECTION_XML = f"""
 MODE_RE = re.compile(r"^\[Tiling\]\[[^\]]+\]$")
 MODE_GROUP = "[UltrawideZones]"
 MODE_KEY = "mode="
+OUTPUT_MODE_PREFIX = "mode_"
+OUTPUT_ROWS_PREFIX = "rows_"
+OUTPUT_ID_RE = re.compile(r"^[A-Za-z0-9._:+-]{1,64}$")
+MODE_RANGE = range(1, 13)
+SNAPSHOT_MAX_BYTES = 4 * 1024 * 1024
 
 
 def kwinrc_path():
     return Path(os.environ.get("KWINRC", Path.home() / ".config" / "kwinrc"))
+
+
+def snapshot_path():
+    state = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local" / "state"))
+    return state / "ultrawidezones" / "windows.json"
+
+
+# The session save script (scripts/kwin-session.sh) runs inside KWin, which can
+# only reach the outside through D-Bus, so it hands its window list here.
+def write_window_snapshot(text):
+    if len(text.encode()) > SNAPSHOT_MAX_BYTES:
+        raise ValueError("Snapshot is too large")
+    json.loads(text)
+    path = snapshot_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
 
 
 def layout_json(count):
@@ -78,7 +140,7 @@ def current_mode():
         except ValueError:
             continue
 
-        if count in range(2, 9):
+        if count in MODE_RANGE:
             return count
 
     in_tiling_output = False
@@ -101,6 +163,151 @@ def current_mode():
             return count
 
     return 3
+
+
+def output_modes():
+    path = kwinrc_path()
+    modes = {}
+    if not path.exists():
+        return modes
+
+    in_mode_group = False
+    for line in path.read_text().splitlines():
+        if line.startswith("["):
+            in_mode_group = line == MODE_GROUP
+            continue
+
+        if not in_mode_group or not line.startswith(OUTPUT_MODE_PREFIX):
+            continue
+
+        key, _, value = line.partition("=")
+        output = key[len(OUTPUT_MODE_PREFIX):]
+        try:
+            count = int(value)
+        except ValueError:
+            continue
+
+        if output and count in MODE_RANGE:
+            modes[output] = count
+
+    return modes
+
+
+def output_modes_string():
+    parts = [f"*={current_mode()}"]
+    parts.extend(f"{output}={count}" for output, count in sorted(output_modes().items()))
+    return ";".join(parts)
+
+
+def write_output_mode(output, count):
+    write_group_entry(f"{OUTPUT_MODE_PREFIX}{output}", count)
+
+
+def write_output_rows(output, rows):
+    write_group_entry(f"{OUTPUT_ROWS_PREFIX}{output}", rows)
+
+
+def read_group_int(key):
+    path = kwinrc_path()
+    if not path.exists():
+        return None
+    in_mode_group = False
+    for line in path.read_text().splitlines():
+        if line.startswith("["):
+            in_mode_group = line == MODE_GROUP
+            continue
+        name, _, value = line.partition("=")
+        if in_mode_group and name == key:
+            try:
+                return int(value)
+            except ValueError:
+                return None
+    return None
+
+
+def output_layout(output):
+    columns = read_group_int(f"{OUTPUT_MODE_PREFIX}{output}")
+    rows = read_group_int(f"{OUTPUT_ROWS_PREFIX}{output}")
+    columns = columns if columns in MODE_RANGE else current_mode()
+    rows = rows if rows in MODE_RANGE else 1
+    return columns, rows
+
+
+# The KWin script reports the active output and the list of outputs; both are
+# kept in files so they survive this service exiting when idle.
+def state_file(name):
+    return snapshot_path().parent / name
+
+
+def read_state_names(name):
+    try:
+        text = state_file(name).read_text()
+    except OSError:
+        return []
+    return [n for n in text.split() if OUTPUT_ID_RE.match(n)]
+
+
+def write_state_names(name, names):
+    path = state_file(name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(names) + "\n")
+
+
+# "<active>|<output>:<columns>:<rows>;..." for the Plasma panel widget, which
+# reads it through busctl.
+def layouts_string():
+    active = (read_state_names("active-output") or [""])[0]
+    outputs = read_state_names("outputs")
+    if active and active not in outputs:
+        outputs.append(active)
+    entries = []
+    for output in outputs:
+        columns, rows = output_layout(output)
+        entries.append(f"{output}:{columns}:{rows}")
+    return active + "|" + ";".join(entries)
+
+
+def write_group_entry(key, value):
+    path = kwinrc_path()
+    lines = path.read_text().splitlines() if path.exists() else []
+    entry = f"{key}={value}"
+    prefix = f"{key}="
+    out = []
+    in_mode_group = False
+    saw_group = False
+    wrote = False
+
+    for line in lines:
+        if line.startswith("["):
+            if in_mode_group and not wrote:
+                out.append(entry)
+                wrote = True
+            in_mode_group = line == MODE_GROUP
+            saw_group = saw_group or in_mode_group
+            out.append(line)
+            continue
+
+        if in_mode_group and line.startswith(prefix):
+            if not wrote:
+                out.append(entry)
+                wrote = True
+            continue
+
+        out.append(line)
+
+    if in_mode_group and not wrote:
+        out.append(entry)
+        wrote = True
+
+    if not saw_group:
+        if out and out[-1] != "":
+            out.append("")
+        out.append(MODE_GROUP)
+        out.append(entry)
+
+    tmp = path.with_suffix(path.suffix + ".ultrawidezones.tmp")
+    tmp.write_text("\n".join(out) + "\n")
+    tmp.replace(path)
 
 
 def rewrite_kwinrc(count):
@@ -159,22 +366,56 @@ def rewrite_kwinrc(count):
     return replaced
 
 
-def notify(bus, count):
-    body = f"{count} column drag grid"
-    bus.call_sync(
-        "org.freedesktop.Notifications",
-        "/org/freedesktop/Notifications",
-        "org.freedesktop.Notifications",
-        "Notify",
-        GLib.Variant(
-            "(susssasa{sv}i)",
-            ("Ultrawide Zones", 0, "preferences-system-windows", "Ultrawide Zones", body, [], {}, 1200),
-        ),
-        None,
-        Gio.DBusCallFlags.NONE,
-        1000,
-        None,
-    )
+def plural(count, word):
+    return f"{count} {word}" if count == 1 else f"{count} {word}s"
+
+
+# Each notification replaces the previous one, so tapping A/Z/C/X repeatedly
+# updates a single popup instead of stacking them.
+last_notification_id = 0
+
+
+def show_notification(bus, body):
+    global last_notification_id
+    try:
+        result = bus.call_sync(
+            "org.freedesktop.Notifications",
+            "/org/freedesktop/Notifications",
+            "org.freedesktop.Notifications",
+            "Notify",
+            GLib.Variant(
+                "(susssasa{sv}i)",
+                (
+                    "Ultrawide Zones",
+                    last_notification_id,
+                    "preferences-system-windows",
+                    "Ultrawide Zones",
+                    body,
+                    [],
+                    {"transient": GLib.Variant("b", True)},
+                    1500,
+                ),
+            ),
+            None,
+            Gio.DBusCallFlags.NONE,
+            1000,
+            None,
+        )
+        last_notification_id = result.unpack()[0]
+    except GLib.Error as exc:
+        # Plasma rate-limits rapid notifications; the change itself already
+        # happened, so a missing popup must not fail the D-Bus call.
+        print(f"ultrawidezones-service: notification failed: {exc.message}", file=sys.stderr)
+
+
+def notify(bus, count, output=None):
+    body = plural(count, "column")
+    body = f"{body} drag grid" if output is None else f"{output}: {body}"
+    show_notification(bus, body)
+
+
+def notify_layout(bus, output, columns, rows):
+    show_notification(bus, f"{output}: {plural(columns, 'column')} × {plural(rows, 'row')}")
 
 
 def reconfigure_kwin(bus):
@@ -219,13 +460,95 @@ class Service:
             invocation.return_value(GLib.Variant("(i)", (current_mode(),)))
             return
 
+        if method_name == "GetOutputModes":
+            invocation.return_value(GLib.Variant("(s)", (output_modes_string(),)))
+            return
+
+        if method_name in ("SetActiveOutput", "SetOutputs"):
+            names = parameters.unpack()[0].split(";")
+            if not names or not all(OUTPUT_ID_RE.match(n) for n in names):
+                invocation.return_dbus_error(f"{INTERFACE}.InvalidOutput", "Invalid output name")
+                return
+            try:
+                write_state_names("active-output" if method_name == "SetActiveOutput" else "outputs", names)
+                invocation.return_value(GLib.Variant("(b)", (True,)))
+            except Exception as exc:
+                invocation.return_dbus_error(f"{INTERFACE}.Failed", str(exc))
+            return
+
+        if method_name == "GetLayouts":
+            invocation.return_value(GLib.Variant("(s)", (layouts_string(),)))
+            return
+
+        if method_name in ("SetOutputColumns", "SetOutputRows"):
+            # Used by the Plasma panel widget. KWin reparses kwinrc on
+            # reconfigure; the KWin script then rebuilds the tiles for a new
+            # column count and the patched KWin reads the new row count.
+            output, value = parameters.unpack()
+            if not OUTPUT_ID_RE.match(output):
+                invocation.return_dbus_error(f"{INTERFACE}.InvalidOutput", "Invalid output name")
+                return
+            if value not in MODE_RANGE:
+                invocation.return_dbus_error(f"{INTERFACE}.InvalidMode", "Count must be between 1 and 12")
+                return
+            try:
+                if method_name == "SetOutputColumns":
+                    write_output_mode(output, value)
+                else:
+                    write_output_rows(output, value)
+                reconfigure_kwin(connection)
+                notify_layout(connection, output, *output_layout(output))
+                invocation.return_value(GLib.Variant("(b)", (True,)))
+            except Exception as exc:
+                invocation.return_dbus_error(f"{INTERFACE}.Failed", str(exc))
+            return
+
+        if method_name == "NotifyLayout":
+            output, columns, rows = parameters.unpack()
+            if not OUTPUT_ID_RE.match(output):
+                invocation.return_dbus_error(f"{INTERFACE}.InvalidOutput", "Invalid output name")
+                return
+            try:
+                notify_layout(connection, output, columns, rows)
+                invocation.return_value(GLib.Variant("(b)", (True,)))
+            except Exception as exc:
+                invocation.return_dbus_error(f"{INTERFACE}.Failed", str(exc))
+            return
+
+        if method_name == "SaveWindowSnapshot":
+            try:
+                write_window_snapshot(parameters.unpack()[0])
+                invocation.return_value(GLib.Variant("(b)", (True,)))
+            except Exception as exc:
+                invocation.return_dbus_error(f"{INTERFACE}.Failed", str(exc))
+            return
+
+        if method_name == "SetOutputMode":
+            output, count = parameters.unpack()
+            if not OUTPUT_ID_RE.match(output):
+                invocation.return_dbus_error(f"{INTERFACE}.InvalidOutput", "Invalid output name")
+                return
+            if count not in MODE_RANGE:
+                invocation.return_dbus_error(f"{INTERFACE}.InvalidMode", "Mode must be between 1 and 12")
+                return
+
+            try:
+                # The KWin script rebuilds the live tiles for this output;
+                # only the per-output count is persisted here.
+                write_output_mode(output, count)
+                notify(connection, count, output)
+                invocation.return_value(GLib.Variant("(b)", (True,)))
+            except Exception as exc:
+                invocation.return_dbus_error(f"{INTERFACE}.Failed", str(exc))
+            return
+
         if method_name != "SetMode":
             invocation.return_dbus_error(f"{INTERFACE}.Error", f"Unknown method: {method_name}")
             return
 
         count = parameters.unpack()[0]
-        if count not in range(2, 9):
-            invocation.return_dbus_error(f"{INTERFACE}.InvalidMode", "Mode must be between 2 and 8")
+        if count not in MODE_RANGE:
+            invocation.return_dbus_error(f"{INTERFACE}.InvalidMode", "Mode must be between 1 and 12")
             return
 
         try:

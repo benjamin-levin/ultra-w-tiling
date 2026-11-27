@@ -12,6 +12,7 @@ STAGE="${STAGE:-$WORKDIR/stage}"
 CONFIG_LOG="${CONFIG_LOG:-$WORKDIR/configure.log}"
 BUILD_LOG="${BUILD_LOG:-$WORKDIR/build.log}"
 PATCH_FILE="$REPO_ROOT/patches/kwin-${KWIN_VERSION}-ultrawide-zones.patch"
+RESTART_KWIN="${RESTART_KWIN:-0}"
 
 packages=(
   build-essential
@@ -156,11 +157,16 @@ The installer will:
   - back up overwritten /usr files under /var/backups/kwin-ultrawidezones-*
   - atomically replace the staged KWin files in /usr
   - install the Ultrawide Zones KWin script and D-Bus service in your home directory
-  - enable Meta+Alt+2 through Meta+Alt+8 shortcuts
+  - install the Ultrawide Zones panel widget and add it after your task manager
+  - enable Meta+Alt+1 through Meta+Alt+8 shortcuts
   - disable the older external input watcher service, if it exists
 
-You must log out of Plasma Wayland and log back in after this finishes.
 EOF
+  if [[ "$RESTART_KWIN" == "1" ]]; then
+    echo "KWin restarts in place when this finishes (you will be asked first)."
+  else
+    echo "You must log out of Plasma Wayland and log back in after this finishes."
+  fi
 
   read -r -p "Continue? [y/N] " answer
   case "$answer" in
@@ -198,7 +204,7 @@ prepare_source() {
 
   [[ -f "$SRC/CMakeLists.txt" ]] || die "KWin source tree not found: $SRC"
 
-  if grep -q 'quickTileSpanGeometry' "$SRC/src/window.cpp"; then
+  if grep -q 'changeUltrawideColumns' "$SRC/src/window.cpp"; then
     say "KWin source is already patched"
     return
   fi
@@ -227,8 +233,8 @@ align_dependency_versions() {
 }
 
 verify_patched_source() {
-  grep -q 'quickTileSpanGeometry' "$SRC/src/window.cpp" || die "KWin source is missing the Alt+Shift span patch"
-  grep -q 'QSizeF(0.10, 0.10)' "$SRC/src/tiles/tile.h" || die "KWin source is missing the smaller custom tile minimum"
+  grep -q 'changeUltrawideColumns' "$SRC/src/window.cpp" || die "KWin source is missing the Ultrawide Zones drag patch"
+  grep -q 'QSizeF(0.05, 0.05)' "$SRC/src/tiles/tile.h" || die "KWin source is missing the smaller custom tile minimum"
 }
 
 configure_build() {
@@ -394,13 +400,14 @@ def get_key(lines, section, key):
 
 kwin_lines = read_lines(kwinrc)
 mode = get_key(kwin_lines, "UltrawideZones", "mode")
-if mode not in {"2", "3", "4", "5", "6", "7", "8"}:
+if mode not in {"1", "2", "3", "4", "5", "6", "7", "8"}:
     mode = "3"
 kwin_lines = set_key(kwin_lines, "Plugins", "ultrawidezonesEnabled", "true")
 kwin_lines = set_key(kwin_lines, "UltrawideZones", "mode", mode)
 write_lines(kwinrc, kwin_lines)
 
 shortcut_values = {
+    "UltrawideZones1": "Meta+Alt+1,none,Ultrawide Zones: 1 Column",
     "UltrawideZones2": "Meta+Alt+2,none,Ultrawide Zones: 2 Columns",
     "UltrawideZones3": "Meta+Alt+3,none,Ultrawide Zones: 3 Columns",
     "UltrawideZones4": "Meta+Alt+4,none,Ultrawide Zones: 4 Columns",
@@ -417,6 +424,62 @@ for key, value in shortcut_values.items():
     shortcut_lines = set_key(shortcut_lines, "kwin", key, value)
 write_lines(shortcuts, shortcut_lines)
 PY
+}
+
+# Adds the widget once, right after the task manager on the panel that holds
+# it (or at the end of the first panel). Later runs leave its position alone.
+PANEL_WIDGET_SCRIPT='
+var id = "org.powerhouse.ultrawidezones";
+var all = panels();
+var present = all.some(function(p) {
+    return p.widgets().some(function(w) { return w.type === id; });
+});
+if (present) {
+    print("present");
+} else if (all.length === 0) {
+    print("no panel");
+} else {
+    var tasks = ["org.kde.plasma.icontasks", "org.kde.plasma.taskmanager"];
+    var panel = all.filter(function(p) {
+        return p.widgets().some(function(w) { return tasks.indexOf(w.type) !== -1; });
+    })[0] || all[0];
+    var added = panel.addWidget(id);
+    var anchor = panel.widgets().filter(function(w) { return tasks.indexOf(w.type) !== -1; })[0];
+    if (anchor) {
+        panel.currentConfigGroup = ["General"];
+        var order = String(panel.readConfig("AppletOrder") || "").split(";").filter(function(x) {
+            return x !== "" && x !== String(added.id);
+        });
+        var at = order.indexOf(String(anchor.id));
+        if (at !== -1) {
+            order.splice(at + 1, 0, String(added.id));
+            panel.writeConfig("AppletOrder", order.join(";"));
+            panel.reloadConfig();
+        }
+    }
+    print("added");
+}
+'
+
+install_panel_widget() {
+  local src="$REPO_ROOT/plasmoid/org.powerhouse.ultrawidezones"
+  [[ -f "$src/metadata.json" ]] || die "Missing panel widget: $src"
+
+  say "Installing Ultrawide Zones panel widget"
+  kpackagetool6 -t Plasma/Applet -u "$src" >/dev/null 2>&1 \
+    || kpackagetool6 -t Plasma/Applet -i "$src" >/dev/null \
+    || die "Could not install the panel widget"
+
+  if [[ "${SKIP_PANEL_WIDGET:-0}" == "1" ]]; then
+    return
+  fi
+  local result
+  result="$(qdbus6 org.kde.plasmashell /PlasmaShell org.kde.PlasmaShell.evaluateScript "$PANEL_WIDGET_SCRIPT" 2>&1 || true)"
+  case "$result" in
+    present) ;;
+    added) echo "Added the Ultrawide Zones widget to your panel (after the task manager)." ;;
+    *) echo "Could not add the panel widget automatically ($result); add \"Ultrawide Zones\" from Add Widgets." ;;
+  esac
 }
 
 disable_external_watcher() {
@@ -438,12 +501,111 @@ PY
   fi
 }
 
+# kwin_wayland --replace makes KWin exit with code 133, which
+# kwin_wayland_wrapper treats as a restart request: it relaunches the installed
+# (patched) kwin_wayland on the same Wayland socket, so the session survives.
+# scripts/kwin-session.sh saves every window first, then relaunches the apps
+# that could not reconnect and puts every window back where it was.
+restart_kwin() {
+  local session="$REPO_ROOT/scripts/kwin-session.sh"
+  [[ "${XDG_SESSION_TYPE:-}" == "wayland" ]] || die "Not in a Wayland session; log out and back in to load KWin instead"
+  pgrep -u "$USER" -f '^/usr/bin/kwin_wayland_wrapper' >/dev/null || die "kwin_wayland_wrapper is not running; log out and back in to load KWin instead"
+
+  local old_pid closing answer
+  old_pid="$(pgrep -u "$USER" -x kwin_wayland | head -n 1)"
+  closing="$(bash "$session" closing)"
+
+  say "Restarting KWin in place"
+  if [[ -n "$closing" ]]; then
+    echo "These apps cannot reconnect. They are relaunched afterwards, but unsaved work"
+    echo "and anything running inside them (e.g. terminal sessions) is lost:"
+    printf '  %s\n' $closing
+  fi
+  echo "KDE/Qt apps reconnect. Every window is put back where it was."
+  echo "If the desktop does not come back, log out and back in."
+  if [[ "${NOCONFIRM:-0}" != "1" ]]; then
+    read -r -p "Restart KWin now? [y/N] " answer
+    case "$answer" in
+      y|Y|yes|YES) ;;
+      *) echo "Skipped. Log out and back in to load the new KWin."; return ;;
+    esac
+  fi
+
+  say "Saving window session"
+  bash "$session" save || die "Could not save the window session; KWin was not restarted"
+
+  kwin_wayland --replace >/dev/null 2>&1 || die "kwin_wayland --replace failed"
+
+  local waited=0 new_pid=""
+  while (( waited < 30 )); do
+    sleep 1
+    waited=$((waited + 1))
+    new_pid="$(pgrep -u "$USER" -x kwin_wayland | head -n 1 || true)"
+    if [[ -n "$new_pid" && "$new_pid" != "$old_pid" ]] \
+      && busctl --user status org.kde.KWin >/dev/null 2>&1; then
+      say "KWin restarted (pid $old_pid -> $new_pid) running $(kwin_wayland --version 2>/dev/null)"
+      # Give reconnecting apps a moment to map their windows again.
+      sleep 2
+      bash "$session" restore || echo "Window restore failed; run scripts/kwin-session.sh restore to retry."
+      return
+    fi
+  done
+  die "KWin did not come back within 30 seconds; log out and back in"
+}
+
+# --user-only cannot update KWin itself. Say so when the patched KWin that is
+# running is older than the one built or installed, since the C++ side (drag
+# keys, outline, column rebuilds) then still behaves the old way.
+warn_stale_kwin() {
+  local installed built running_start
+  installed="$(readlink -f "$(/sbin/ldconfig -p 2>/dev/null | awk '/libkwin\.so\.6 / { print $NF; exit }')" 2>/dev/null || true)"
+  built="$(readlink -f "$BUILD/bin/libkwin.so.6" 2>/dev/null || true)"
+  [[ -n "$installed" && -f "$installed" ]] || return 0
+
+  if [[ -n "$built" && -f "$built" ]] && ! cmp -s "$built" "$installed"; then
+    echo "WARNING: a newer patched KWin is built but not installed. Run: $0 --restart-kwin"
+    return
+  fi
+
+  running_start="$(ps -o lstart= -p "$(pgrep -u "$USER" -x kwin_wayland | head -n 1)" 2>/dev/null || true)"
+  if [[ -n "$running_start" ]] && (( $(date -d "$running_start" +%s) < $(stat -c %Y "$installed") )); then
+    echo "WARNING: the installed KWin is newer than the running one. Run: $0 --restart-only"
+  fi
+}
+
 reconfigure_kwin() {
   say "Requesting KWin reconfigure"
   busctl --user call org.kde.KWin /KWin org.kde.KWin reconfigure >/dev/null 2>&1 || true
 }
 
 main() {
+  local user_only=0
+  for arg in "$@"; do
+    case "$arg" in
+      --user-only) user_only=1 ;;
+      --restart-kwin) RESTART_KWIN=1 ;;
+      --restart-only) restart_kwin; return ;;
+      *) die "Unknown option: $arg (use --user-only, --restart-kwin or --restart-only)" ;;
+    esac
+  done
+
+  # --user-only refreshes the KWin script, D-Bus service and shortcuts in your
+  # home directory without sudo or rebuilding KWin.
+  if [[ "$user_only" == "1" ]]; then
+    install_user_files
+    install_panel_widget
+    disable_external_watcher
+    validate_user_files
+    pkill -u "$USER" -f "$HOME/.local/bin/ultrawidezones-service" >/dev/null 2>&1 || true
+    reconfigure_kwin
+    # Reload the running script so the new code takes effect without logging out.
+    busctl --user call org.kde.KWin /Scripting org.kde.kwin.Scripting unloadScript s ultrawidezones >/dev/null 2>&1 || true
+    busctl --user call org.kde.KWin /Scripting org.kde.kwin.Scripting start >/dev/null 2>&1 || true
+    say "User files updated."
+    warn_stale_kwin
+    return
+  fi
+
   confirm
   install_dependencies
   prepare_source
@@ -454,17 +616,24 @@ main() {
   stage_install
   install_staged_files
   install_user_files
+  install_panel_widget
   disable_external_watcher
   validate_user_files
   reconfigure_kwin
+
+  local load_step="Log out of Plasma Wayland and log back in (or run again with --restart-only)."
+  if [[ "$RESTART_KWIN" == "1" ]]; then
+    restart_kwin
+    load_step="If KWin was not restarted above, log out and back in."
+  fi
 
   cat <<EOF
 
 Done.
 
 Next steps:
-  1. Log out of Plasma Wayland and log back in.
-  2. Use Meta+Alt+2 through Meta+Alt+8 to switch column count.
+  1. $load_step
+  2. Use Meta+Alt+1 through Meta+Alt+8 to switch the active display's column count.
   3. Alt-drag selects one segment.
   4. Alt+Shift-drag spans from the first segment to the segment under the pointer.
 

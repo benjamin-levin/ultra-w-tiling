@@ -1,6 +1,6 @@
 import AppKit
 
-final class AppController: NSObject, NSApplicationDelegate {
+final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let zoneEngine = ZoneEngine()
     private let accessibility = AccessibilityWindowController()
@@ -15,6 +15,17 @@ final class AppController: NSObject, NSApplicationDelegate {
     private let notifier = NotificationController()
     private var permissionTimer: Timer?
     private var lastHadProblem = false
+    private var lastActiveDisplay = ""
+
+    // The active display is the one under the pointer; column hotkeys, the menu
+    // and the menu bar icon all apply to it.
+    private var activeScreen: NSScreen? {
+        CoordinateSpace.screen(containing: NSEvent.mouseLocation)
+    }
+
+    private var activeLayout: DisplayLayout {
+        activeScreen.map { zoneEngine.layout(for: $0) } ?? DisplayLayout(columns: 3, rows: 1)
+    }
 
     private var hasProblem: Bool {
         !accessibility.isTrusted || !gestures.isRunning
@@ -22,9 +33,8 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
-        zoneEngine.count = UserDefaults.standard.integer(forKey: "zoneCount")
-        if !ZoneEngine.validCounts.contains(zoneEngine.count) {
-            zoneEngine.count = 3
+        gestures.onLayoutChanged = { [weak self] in
+            self?.refreshStatus()
         }
 
         configureStatusItem()
@@ -47,15 +57,22 @@ final class AppController: NSObject, NSApplicationDelegate {
         if accessibility.isTrusted && !gestures.isRunning {
             gestures.start()
         }
-        if hasProblem != lastHadProblem {
+        let activeDisplay = activeScreen.map(ZoneEngine.key(for:)) ?? ""
+        if hasProblem != lastHadProblem || activeDisplay != lastActiveDisplay {
             refreshStatus()
         }
     }
 
     private func refreshStatus() {
         lastHadProblem = hasProblem
+        lastActiveDisplay = activeScreen.map(ZoneEngine.key(for:)) ?? ""
         updateStatusIcon()
         rebuildMenu()
+    }
+
+    // Rebuild on open so the menu reflects the display the pointer is on now.
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        refreshStatus()
     }
 
     private func configureStatusItem() {
@@ -65,7 +82,8 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     private func updateStatusIcon() {
         statusItem.button?.title = ""
-        let bottom = hasProblem ? "!" : "\(zoneEngine.count)"
+        let layout = activeLayout
+        let bottom = hasProblem ? "!" : "\(layout.rows):\(layout.columns)"
         statusItem.button?.image = Self.stackedIcon(top: "UW", bottom: bottom)
         statusItem.button?.imagePosition = .imageOnly
     }
@@ -91,23 +109,32 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func rebuildMenu() {
-        let menu = NSMenu()
+        // Reuse one menu so menuNeedsUpdate can refill it while it opens.
+        let menu = statusItem.menu ?? NSMenu()
+        menu.removeAllItems()
+        menu.delegate = self
 
         if hasProblem {
             addPermissionWarning(to: menu)
         }
 
-        for count in ZoneEngine.validCounts {
-            let item = NSMenuItem(
-                title: "\(count) Columns",
-                action: #selector(selectMode(_:)),
-                keyEquivalent: ""
-            )
-            item.target = self
-            item.tag = count
-            item.state = count == zoneEngine.count ? .on : .off
-            menu.addItem(item)
-        }
+        // Both submenus apply to the display under the pointer only.
+        let layout = activeLayout
+        menu.addItem(NSMenuItem(title: activeScreen?.localizedName ?? "Display", action: nil, keyEquivalent: ""))
+        menu.addItem(countSubmenu(
+            title: "Columns",
+            word: "Column",
+            range: ZoneEngine.validCounts,
+            current: layout.columns,
+            action: #selector(selectMode(_:))
+        ))
+        menu.addItem(countSubmenu(
+            title: "Rows",
+            word: "Row",
+            range: 1...ZoneEngine.maxRows,
+            current: layout.rows,
+            action: #selector(selectRows(_:))
+        ))
 
         menu.addItem(.separator())
 
@@ -138,6 +165,31 @@ final class AppController: NSObject, NSApplicationDelegate {
         menu.addItem(quitItem)
 
         statusItem.menu = menu
+    }
+
+    private func countSubmenu(
+        title: String,
+        word: String,
+        range: ClosedRange<Int>,
+        current: Int,
+        action: Selector
+    ) -> NSMenuItem {
+        let submenu = NSMenu(title: title)
+        for count in range {
+            let item = NSMenuItem(
+                title: count == 1 ? "1 \(word)" : "\(count) \(word)s",
+                action: action,
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.tag = count
+            item.state = count == current ? .on : .off
+            submenu.addItem(item)
+        }
+
+        let parent = NSMenuItem(title: "\(title): \(current)", action: nil, keyEquivalent: "")
+        parent.submenu = submenu
+        return parent
     }
 
     private func addPermissionWarning(to menu: NSMenu) {
@@ -185,16 +237,34 @@ final class AppController: NSObject, NSApplicationDelegate {
         setMode(sender.tag)
     }
 
+    @objc private func selectRows(_ sender: NSMenuItem) {
+        guard let screen = activeScreen else {
+            return
+        }
+
+        var layout = zoneEngine.layout(for: screen)
+        layout.rows = sender.tag
+        zoneEngine.setLayout(layout, for: screen)
+        refreshStatus()
+        let applied = zoneEngine.layout(for: screen)
+        notifier.showLayoutChanged(display: screen.localizedName, columns: applied.columns, rows: applied.rows)
+    }
+
     private func setMode(_ count: Int) {
         guard ZoneEngine.validCounts.contains(count) else {
             return
         }
 
-        zoneEngine.count = count
-        UserDefaults.standard.set(count, forKey: "zoneCount")
-        updateStatusIcon()
-        rebuildMenu()
-        notifier.showModeChanged(count: count)
+        guard let screen = activeScreen else {
+            return
+        }
+
+        var layout = zoneEngine.layout(for: screen)
+        layout.columns = count
+        zoneEngine.setLayout(layout, for: screen)
+        refreshStatus()
+        let applied = zoneEngine.layout(for: screen)
+        notifier.showLayoutChanged(display: screen.localizedName, columns: applied.columns, rows: applied.rows)
     }
 
     @objc private func requestAccessibilityPermission() {

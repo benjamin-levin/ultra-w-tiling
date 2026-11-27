@@ -75,10 +75,8 @@ final class GestureController {
 
     private var loggedEventTypes = Set<UInt32>()
     private var swallowedKeyUps = Set<Int>()
-    // Row count persists across drags and launches.
-    private var rows = min(max(UserDefaults.standard.integer(forKey: "rowCount"), 1), ZoneEngine.maxRows) {
-        didSet { UserDefaults.standard.set(rows, forKey: "rowCount") }
-    }
+    // Called after A/Z changes a display's rows so the menu bar can refresh.
+    var onLayoutChanged: (() -> Void)?
 
     // Returns true when the event should be swallowed.
     fileprivate func handle(type: CGEventType, event: CGEvent) -> Bool {
@@ -109,7 +107,8 @@ final class GestureController {
     // not also receive them.
     private func handleKey(type: CGEventType, event: CGEvent) -> Bool {
         let keyCode = Int(event.getIntegerValueField(.keyboardEventKeycode))
-        guard keyCode == kVK_ANSI_A || keyCode == kVK_ANSI_Z else {
+        let layoutKeys = [kVK_ANSI_A, kVK_ANSI_Z, kVK_ANSI_C, kVK_ANSI_X]
+        guard layoutKeys.contains(keyCode) else {
             return false
         }
 
@@ -121,10 +120,25 @@ final class GestureController {
             return false
         }
 
-        if event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
-            let delta = keyCode == kVK_ANSI_A ? 1 : -1
-            rows = min(max(rows + delta, 1), ZoneEngine.maxRows)
-            // Re-latch the span corner so it stays inside the new row grid.
+        if event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
+           let screen = CoordinateSpace.screen(containing: mouseLocation) {
+            // A/Z change rows and C/X change columns on the display under the
+            // pointer; both persist there.
+            var layout = zoneEngine.layout(for: screen)
+            switch keyCode {
+            case kVK_ANSI_A, kVK_ANSI_Z:
+                let delta = keyCode == kVK_ANSI_A ? 1 : -1
+                layout.rows = min(max(layout.rows + delta, 1), ZoneEngine.maxRows)
+            default:
+                let delta = keyCode == kVK_ANSI_C ? 1 : -1
+                layout.columns = min(max(layout.columns + delta, ZoneEngine.validCounts.lowerBound), ZoneEngine.validCounts.upperBound)
+            }
+            zoneEngine.setLayout(layout, for: screen)
+            onLayoutChanged?()
+            // Shown on every press, even at a limit, so the current grid is visible.
+            let applied = zoneEngine.layout(for: screen)
+            notifier.showLayoutChanged(display: screen.localizedName, columns: applied.columns, rows: applied.rows)
+            // Re-latch the span corner so it stays inside the new grid.
             drag.spanStart = nil
             self.drag = drag
             updatePreview(flags: event.flags)
@@ -199,8 +213,9 @@ final class GestureController {
             return nil
         }
 
-        let column = zoneEngine.zoneIndex(at: point, in: screen.visibleFrame)
-        let row = zoneEngine.rowIndex(at: point, in: screen.visibleFrame, rows: rows)
+        let layout = zoneEngine.layout(for: screen)
+        let column = zoneEngine.zoneIndex(at: point, in: screen.visibleFrame, columns: layout.columns)
+        let row = zoneEngine.rowIndex(at: point, in: screen.visibleFrame, rows: layout.rows)
         if flags.contains(.maskShift) {
             if drag.spanStart == nil {
                 drag.spanStart = (column, row)
@@ -210,8 +225,13 @@ final class GestureController {
         }
 
         let start = drag.spanStart ?? (column, row)
-        var selection = zoneEngine.selection(start: start.column, end: column, span: drag.spanStart != nil)
-        selection.rows = rows
+        var selection = zoneEngine.selection(
+            start: start.column,
+            end: column,
+            span: drag.spanStart != nil,
+            columns: layout.columns
+        )
+        selection.rows = layout.rows
         selection.row = min(start.row, row)
         selection.rowSpan = abs(start.row - row) + 1
         return (screen, selection)

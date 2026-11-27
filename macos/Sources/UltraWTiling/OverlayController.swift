@@ -33,7 +33,7 @@ final class OverlayController {
             self.overlayView = view
         }
 
-        view.count = zoneEngine.count
+        view.count = selection.columns
         view.selection = selection
         view.needsDisplay = true
         panel?.orderFrontRegardless()
@@ -48,7 +48,7 @@ final class OverlayController {
 
 private final class OverlayView: NSView {
     var count = 3
-    var selection = ZoneSelection(start: 0, span: 1)
+    var selection = ZoneSelection(columns: 3, start: 0, span: 1)
 
     override var isFlipped: Bool {
         true

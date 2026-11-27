@@ -16,6 +16,7 @@ search() {
 
 echo "Checking shell syntax"
 bash -n "$ROOT/scripts/install.sh"
+bash -n "$ROOT/scripts/kwin-session.sh"
 bash -n "$ROOT/scripts/build-ultrawidezones-kwin.sh"
 bash -n "$ROOT/macos/scripts/build-app.sh"
 bash -n "$ROOT/tools/verify-package.sh"
@@ -32,13 +33,21 @@ PY
 if command -v node >/dev/null 2>&1; then
   echo "Checking KWin script syntax"
   node --check "$JS_FILE"
+  node --check "$ROOT/scripts/kwin-session/save.js"
+  # restore.js expects SESSION to be prepended at load time.
+  printf 'var SESSION = { windows: [] };\n' | cat - "$ROOT/scripts/kwin-session/restore.js" >"${TMPDIR:-/tmp}/uwz-restore-check.js"
+  node --check "${TMPDIR:-/tmp}/uwz-restore-check.js"
+  rm -f "${TMPDIR:-/tmp}/uwz-restore-check.js"
 else
   echo "Skipping KWin script syntax check because node is not installed"
 fi
 
+echo "Checking panel widget metadata"
+python3 -c 'import json, sys; json.load(open(sys.argv[1]))' "$ROOT/plasmoid/org.powerhouse.ultrawidezones/metadata.json"
+
 echo "Checking KWin patch markers"
-search 'quickTileSpanGeometry' "$PATCH_FILE"
-search 'QSizeF\(0\.10, 0\.10\)' "$PATCH_FILE"
+search 'changeUltrawideColumns' "$PATCH_FILE"
+search 'QSizeF\(0\.05, 0\.05\)' "$PATCH_FILE"
 search 'QTimer::singleShot' "$PATCH_FILE"
 
 if [[ "$(uname -s)" == "Darwin" ]] && command -v swift >/dev/null 2>&1; then
