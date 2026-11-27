@@ -2,7 +2,7 @@
 
 Ultra-W Tiling is an ultrawide window tiling project for 32:9 displays. It provides fast horizontal zone picking for 1 through 12 equal columns.
 
-The Linux implementation is a Plasma/KWin 6.6.6 customization. The macOS implementation is a native Swift/AppKit menu-bar app.
+The Linux implementation is a Plasma/KWin 6.6.6 customization. The macOS implementation is a native Swift/AppKit menu-bar app. The Windows implementation is a native Win32 tray app in `windows/` (see `windows/README.md`).
 
 ## Linux/KWin
 
