@@ -10,7 +10,9 @@ mkdir -p "$ROOT/dist"
 flags=(-target x86_64-windows-gnu -O2 -std=c++20 -fno-exceptions -fno-rtti -Wl,--subsystem,windows)
 zig c++ "${flags[@]}" -Wall -Wextra -Wno-unused-parameter -o "$ROOT/dist/UltraWTiling.exe" \
   "$ROOT/src/ultrawtiling.cpp" -luser32 -lgdi32 -lshell32 -ldwmapi -ladvapi32
-# Window used by tests/e2e.ps1.
+# Test helpers used by tests/e2e*.ps1.
 zig c++ "${flags[@]}" -o "$ROOT/dist/uwz-testwin.exe" "$ROOT/tests/testwin.cpp" -luser32 -lgdi32 -lshell32
+zig c++ -target x86_64-windows-gnu -O2 -std=c++20 -municode -o "$ROOT/dist/uwz-display.exe" "$ROOT/tests/display.cpp" \
+  -luser32 -lshcore
 
 echo "Built $ROOT/dist/UltraWTiling.exe"

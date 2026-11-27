@@ -55,6 +55,7 @@ constexpr UINT WM_APP_SNAP = WM_APP + 3;
 constexpr UINT_PTR kTimerDrag = 1;
 constexpr UINT_PTR kTimerIcon = 2;
 constexpr UINT_PTR kTimerBanner = 3;
+constexpr UINT_PTR kTimerSnapCheck = 4;
 
 constexpr UINT kMenuQuit = 1;
 constexpr UINT kMenuStartup = 2;
@@ -83,8 +84,10 @@ struct Selection {
 struct Drag {
     bool active = false;
     bool resizing = false;
+    bool hitKnown = false;  // the hit test told move from resize
     HWND window = nullptr;
-    RECT startRect{};
+    RECT startRect{};       // last seen window rectangle
+    HMONITOR lastMonitor = nullptr;
     POINT startPoint{};
     bool spanActive = false;
     HMONITOR spanMonitor = nullptr;
@@ -105,6 +108,8 @@ HICON g_trayIcon;
 std::wstring g_iconText;
 Drag g_drag;
 HWND g_lastForeground;
+HWND g_snapWindow;  // last snap, checked again once the app settles
+RECT g_snapTarget;
 bool g_altUsedInDrag = false;
 std::set<DWORD> g_swallowedKeyUps;
 std::wstring g_bannerText;
@@ -261,12 +266,17 @@ RECT selectionRect(const Selection &s) {
             edge(s.area.top, height, s.row + s.rowSpan, s.layout.rows)};
 }
 
+RECT visibleFrame(HWND window) {
+    RECT frame;
+    if (FAILED(DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, &frame, sizeof(frame)))) {
+        GetWindowRect(window, &frame);
+    }
+    return frame;
+}
+
 // Windows 10/11 frames carry invisible resize borders; position the visible
 // frame on the cell rather than the outer window rectangle.
-void moveWindowTo(HWND window, RECT target) {
-    if (IsZoomed(window) || IsIconic(window)) {
-        ShowWindow(window, SW_RESTORE);
-    }
+void placeFrame(HWND window, RECT target) {
     RECT outer;
     RECT visible;
     GetWindowRect(window, &outer);
@@ -280,6 +290,45 @@ void moveWindowTo(HWND window, RECT target) {
                  SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     log(L"snapped window %p to %ld,%ld %ldx%ld", window, target.left, target.top, target.right - target.left,
         target.bottom - target.top);
+}
+
+bool frameMatches(HWND window, const RECT &target) {
+    RECT frame = visibleFrame(window);
+    return std::abs(frame.left - target.left) <= 1 && std::abs(frame.top - target.top) <= 1 &&
+           std::abs(frame.right - target.right) <= 1 && std::abs(frame.bottom - target.bottom) <= 1;
+}
+
+void moveWindowTo(HWND window, RECT target) {
+    if (IsZoomed(window) || IsIconic(window)) {
+        ShowWindow(window, SW_RESTORE);
+    }
+    placeFrame(window, target);
+    // A move onto a display with another scale makes a DPI-aware app resize
+    // itself (WM_DPICHANGED) after the move. Place it again once it settles.
+    g_snapWindow = window;
+    g_snapTarget = target;
+    SetTimer(g_main, kTimerSnapCheck, 150, nullptr);
+}
+
+void checkSnap() {
+    KillTimer(g_main, kTimerSnapCheck);
+    if (g_snapWindow && IsWindow(g_snapWindow) && !frameMatches(g_snapWindow, g_snapTarget)) {
+        // Either the app resized itself for a new scale, or Windows rounded a
+        // DPI-unaware window's scaled position. Correct by the measured error.
+        RECT frame = visibleFrame(g_snapWindow);
+        RECT outer;
+        GetWindowRect(g_snapWindow, &outer);
+        outer.left += g_snapTarget.left - frame.left;
+        outer.top += g_snapTarget.top - frame.top;
+        outer.right += g_snapTarget.right - frame.right;
+        outer.bottom += g_snapTarget.bottom - frame.bottom;
+        SetWindowPos(g_snapWindow, nullptr, outer.left, outer.top, outer.right - outer.left, outer.bottom - outer.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        frame = visibleFrame(g_snapWindow);
+        log(L"window %p was off its cell after the snap; corrected to %ld,%ld,%ld,%ld", g_snapWindow, frame.left,
+            frame.top, frame.right, frame.bottom);
+    }
+    g_snapWindow = nullptr;
 }
 
 // ---------------------------------------------------------------- banner
@@ -413,14 +462,21 @@ void updateDrag() {
         g_drag.active = false;
         return;
     }
-    if (std::abs((now.right - now.left) - (g_drag.startRect.right - g_drag.startRect.left)) > 2 ||
-        std::abs((now.bottom - now.top) - (g_drag.startRect.bottom - g_drag.startRect.top)) > 2) {
+    // Without a hit test answer, a size change means a border drag, unless
+    // the window just crossed onto a display with another scale and resized
+    // itself to match.
+    const HMONITOR nowMonitor = MonitorFromRect(&now, MONITOR_DEFAULTTONEAREST);
+    const bool sizeChanged = std::abs((now.right - now.left) - (g_drag.startRect.right - g_drag.startRect.left)) > 2 ||
+                             std::abs((now.bottom - now.top) - (g_drag.startRect.bottom - g_drag.startRect.top)) > 2;
+    if (sizeChanged && !g_drag.hitKnown && nowMonitor == g_drag.lastMonitor) {
         g_drag.resizing = true;  // a border drag resizes; leave it alone
         hideOverlay();
         log(L"drag is a resize (%ldx%ld -> %ldx%ld); ignoring", g_drag.startRect.right - g_drag.startRect.left,
             g_drag.startRect.bottom - g_drag.startRect.top, now.right - now.left, now.bottom - now.top);
         return;
     }
+    g_drag.startRect = now;
+    g_drag.lastMonitor = nowMonitor;
 
     if (!altDown()) {
         g_drag.spanActive = false;
@@ -467,6 +523,35 @@ void updateDrag() {
     }
 }
 
+// Ask the window what is under the pointer where the drag began: a sizing
+// border means a resize, anything on the caption a move. Returns false if the
+// answer is unclear (hung app, custom hit testing).
+bool classifyDrag(HWND window, bool *resizing) {
+    // Hit testing uses the coordinates of the window's own DPI awareness.
+    DPI_AWARENESS_CONTEXT previous = SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(window));
+    POINT cursor;
+    GetCursorPos(&cursor);
+    DWORD_PTR hit = HTNOWHERE;
+    const bool answered = SendMessageTimeoutW(window, WM_NCHITTEST, 0, MAKELPARAM(cursor.x, cursor.y),
+                                              SMTO_ABORTIFHUNG | SMTO_BLOCK, 100, &hit) != 0;
+    SetThreadDpiAwarenessContext(previous);
+    const LONG code = static_cast<LONG>(static_cast<LONG_PTR>(hit));
+    log(L"hit test %ls %ld", answered ? L"answered" : L"timed out", code);
+    if (!answered) {
+        return false;
+    }
+    if ((code >= HTLEFT && code <= HTBOTTOMRIGHT) || code == HTSIZE) {
+        *resizing = true;
+        return true;
+    }
+    if (code == HTCAPTION || code == HTSYSMENU || code == HTMINBUTTON || code == HTMAXBUTTON || code == HTCLOSE ||
+        code == HTMENU) {
+        *resizing = false;
+        return true;
+    }
+    return false;
+}
+
 void beginDrag(HWND window) {
     window = GetAncestor(window, GA_ROOT);
     if (!window || window == g_overlay || window == g_banner || window == g_main) {
@@ -476,9 +561,13 @@ void beginDrag(HWND window) {
     g_drag.active = true;
     g_drag.window = window;
     GetWindowRect(window, &g_drag.startRect);
+    g_drag.lastMonitor = MonitorFromRect(&g_drag.startRect, MONITOR_DEFAULTTONEAREST);
     GetCursorPos(&g_drag.startPoint);
+    bool resizing = false;
+    g_drag.hitKnown = classifyDrag(window, &resizing);
+    g_drag.resizing = g_drag.hitKnown && resizing;
     SetTimer(g_main, kTimerDrag, 15, nullptr);
-    log(L"move start %p", window);
+    log(L"move start %p%ls", window, g_drag.resizing ? L" (resize)" : L"");
     updateDrag();
 }
 
@@ -760,6 +849,8 @@ LRESULT CALLBACK mainProc(HWND window, UINT message, WPARAM wParam, LPARAM lPara
             updateDrag();
         } else if (wParam == kTimerIcon) {
             refreshTray();
+        } else if (wParam == kTimerSnapCheck) {
+            checkSnap();
         } else if (wParam == kTimerBanner) {
             KillTimer(window, kTimerBanner);
             ShowWindow(g_banner, SW_HIDE);

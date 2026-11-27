@@ -20,14 +20,35 @@ From Linux or macOS with [Zig](https://ziglang.org/download/) 0.13:
 windows/build.sh
 ```
 
-This writes `windows/dist/UltraWTiling.exe` (about 350 KB, no runtime to install) and the test window `uwz-testwin.exe`.
+This writes `windows/dist/UltraWTiling.exe` (about 350 KB, no runtime to install) and the test helpers `uwz-testwin.exe` and `uwz-display.exe`.
+
+## Displays and scaling
+
+Each display keeps its own grid, and Alt-drags work across displays with different scaling: a window dragged onto another display snaps into that display's grid, and an app that resizes itself for the new scale is placed again once it settles. One known limit: an old DPI-unaware app snapped to the left edge of a display next to a display with a different scale can land up to 3 px off, because Windows rounds its position there; inner cells are exact.
 
 ## Test
 
-`tests/e2e.ps1` runs on an interactive Windows desktop with `UltraWTiling.exe` running and `uwz-testwin.exe` next to the script. It opens three test windows (tall, wide and square), drives real mouse and keyboard input with `SendInput`, and checks each window's visible frame against the expected cell: Alt snap, Alt released before the drop, Shift spans across columns and across a columns × rows rectangle, A/Z/C/X mid-drag, keys not reaching the app, a border resize with Alt held, and Ctrl+Alt+6. It saves screenshots of the overlay and banners.
+The tests run on an interactive Windows desktop with `UltraWTiling.exe` running and `uwz-testwin.exe`, `uwz-display.exe` and `common.ps1` next to the scripts. They drive real mouse and keyboard input with `SendInput` and check each window's visible frame against the expected cell. They save screenshots.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File e2e.ps1 -ShotDir C:\uwztest\shots
+powershell -NoProfile -ExecutionPolicy Bypass -File e2e-displays.ps1 -Part main
 ```
 
-On 2026-11-27 all 11 checks passed in a Windows 11 Pro VM (the Agent Windows image, Guesthouse GPU-PV on the host's integrated Radeon) at 1920 × 1080, 100% scaling.
+- **`e2e.ps1`**, on the primary display: Alt snap, Alt released before the drop, Shift spans across columns and across a columns × rows rectangle, A/Z/C/X mid-drag, keys not reaching the app, a border resize with Alt held, and Ctrl+Alt+6.
+- **`e2e-displays.ps1 -Part main`**, with two displays: snaps on each display and across them, with DPI-aware and DPI-unaware apps. A over one display leaves the other's grid alone. Releasing Alt after a drag never opens the app's menu bar, and a plain Alt tap still does. It clicks through the tray submenus with the mouse and turns on Start at sign-in.
+- **`e2e-displays.ps1 -Part signin`**, after signing out and in: the app was started by Explorer. It turns Start at sign-in off again and checks that Quit closes the app.
+- **`e2e-displays.ps1 -Part tray`**: the tray clicks on a single display.
+
+`uwz-display.exe list | modes DEVICE | mode DEVICE W H | scale DEVICE PERCENT` lists displays and changes their resolution or scaling without signing out.
+
+On 2026-11-27 all of these passed in a Windows 11 Pro VM (the Agent Windows image, with Guesthouse GPU-PV on the host's integrated Radeon):
+
+| Setup | Test | Result |
+|---|---|---|
+| 1920 × 1080 at 100% | `e2e.ps1` | 11 of 11 |
+| 1920 × 1080 at 125%, plus 2560 × 1440 at 150% | `e2e-displays.ps1 -Part main` | 20 of 20 |
+| 1920 × 1080 at 125%, plus 2560 × 1440 at 150% | `e2e.ps1` | 11 of 11 |
+| After a reboot | `e2e-displays.ps1 -Part signin` | 8 of 8 |
+| One display at 125% | `e2e-displays.ps1 -Part tray` | 3 of 3 |
+| One display at 150% | `e2e.ps1` | 11 of 11 |
